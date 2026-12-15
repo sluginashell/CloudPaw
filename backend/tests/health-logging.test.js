@@ -37,17 +37,8 @@ describe('GET /api/health', () => {
   });
 
   test('503 with no details when the database can\'t answer; the error is logged', async (ctx) => {
-    const realPrepare = t.db.prepare;
-    t.db.prepare = function (sql) {
-      if (sql === 'SELECT 1 AS ok') throw new Error('SIMULATED database is down at /internal/db.js');
-      return realPrepare.call(this, sql);
-    };
-    let logs;
-    try {
-      logs = await captureLogs(ctx, () => t.api('GET', '/api/health'));
-    } finally {
-      t.db.prepare = realPrepare;
-    }
+    const logs = await t.failQueries(/^SELECT 1 AS ok$/, () => captureLogs(ctx, () => t.api('GET', '/api/health')),
+      'SIMULATED database is down at /internal/db.js');
     const res = logs.result;
     assert.equal(res.status, 503);
     assert.deepEqual(res.body, { status: 'error', error: 'Database unavailable' });
@@ -136,17 +127,8 @@ describe('request logs', () => {
   });
 
   test('every log line is a single line of valid JSON', async (ctx) => {
-    const realPrepare = t.db.prepare;
-    t.db.prepare = function (sql) {
-      if (/FROM pets/.test(sql)) throw new Error('SIMULATED\nmulti-line\nerror');
-      return realPrepare.call(this, sql);
-    };
-    let logs;
-    try {
-      logs = await captureLogs(ctx, () => t.api('GET', '/api/pets'));
-    } finally {
-      t.db.prepare = realPrepare;
-    }
+    const logs = await t.failQueries(/FROM pets/, () => captureLogs(ctx, () => t.api('GET', '/api/pets')),
+      'SIMULATED\nmulti-line\nerror');
     assert.ok(logs.all.length >= 2);
     for (const line of logs.all) {
       assert.ok(!line.includes('\n'), 'one line');

@@ -3,13 +3,11 @@
 // ALLOWED_ORIGIN is set here, before the app loads; this file runs in its own
 // process, so the other test files keep the default (any origin). Defaults,
 // other values and startup are checked by running the server as a separate
-// program with a clean environment and a temporary database.
+// program with a clean environment and this file's test schema.
 process.env.ALLOWED_ORIGIN = 'http://localhost:3000, https://d1234.cloudfront.net/';
 
 const { describe, test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { spawn, spawnSync } = require('node:child_process');
@@ -19,20 +17,14 @@ const BACKEND = path.join(__dirname, '..');
 const SETTINGS = ['PORT', 'HOST', 'NODE_ENV', 'ALLOWED_ORIGIN', 'LOG_REQUESTS'];
 
 let t;
-let dir;
-before(async () => {
-  t = await startTestServer();
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudpaw-config-test-'));
-});
-after(async () => {
-  await t.stop();
-  fs.rmSync(dir, { recursive: true, force: true });
-});
+before(async () => { t = await startTestServer(); });
+after(() => t.stop());
 
 // The environment for a separate server process: none of the settings from
-// this process or the terminal, a temporary database, plus `extra`.
+// this process or the terminal, plus `extra`. It keeps the PG* connection
+// settings and DB_SCHEMA, so it uses this file's test schema (dropped by stop()).
 function childEnv(extra = {}) {
-  const env = { ...process.env, DB_PATH: path.join(dir, 'child.db') };
+  const env = { ...process.env, DB_SCHEMA: t.schema };
   for (const name of SETTINGS) delete env[name];
   return { ...env, ...extra };
 }

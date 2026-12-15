@@ -28,7 +28,7 @@ describe('POST /api/inquiries', () => {
     assert.equal(res.body.message, 'Application received!');
     assert.equal(typeof res.body.id, 'number');
 
-    const row = t.db.prepare('SELECT * FROM inquiries WHERE id = ?').get(res.body.id);
+    const row = await t.row('SELECT * FROM inquiries WHERE id = $1', [res.body.id]);
     assert.equal(row.pet_id, 1);
     assert.equal(row.name, 'Ana Applicant');
     assert.equal(row.housing, 'House');
@@ -76,9 +76,9 @@ describe('POST /api/inquiries', () => {
   });
 
   test('nothing is saved when the input is invalid', async () => {
-    const before = t.db.prepare('SELECT COUNT(*) AS n FROM inquiries').get().n;
+    const before = Number((await t.row('SELECT COUNT(*) AS n FROM inquiries')).n);
     await t.api('POST', '/api/inquiries', { body: { ...validInquiry(), email: 'bad' } });
-    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM inquiries').get().n, before);
+    assert.equal(Number((await t.row('SELECT COUNT(*) AS n FROM inquiries')).n), before);
   });
 });
 
@@ -90,7 +90,7 @@ describe('POST /api/messages', () => {
     assert.equal(res.status, 201);
     assert.equal(res.body.message, 'Message sent!');
 
-    const row = t.db.prepare('SELECT * FROM messages WHERE id = ?').get(res.body.id);
+    const row = await t.row('SELECT * FROM messages WHERE id = $1', [res.body.id]);
     assert.equal(row.message, 'Do you foster senior dogs?');
     assert.equal(row.status, 'new');
   });

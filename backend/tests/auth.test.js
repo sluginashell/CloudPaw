@@ -32,7 +32,7 @@ describe('POST /api/auth/signup', () => {
   test('stores the password hashed with scrypt, never as plain text', async () => {
     const email = t.uniqueEmail('signup');
     await t.api('POST', '/api/auth/signup', { body: { name: 'Ana', email, password: 'correct-horse-1' } });
-    const row = t.db.prepare('SELECT password_hash FROM users WHERE email = ?').get(email);
+    const row = await t.row('SELECT password_hash FROM users WHERE email = $1', [email]);
     assert.match(row.password_hash, /^scrypt\$16384\$8\$1\$/);
     assert.ok(!row.password_hash.includes('correct-horse-1'));
   });
@@ -44,7 +44,7 @@ describe('POST /api/auth/signup', () => {
     });
     assert.equal(res.status, 201);
     assert.equal(res.body.user.role, 'adopter');
-    assert.equal(t.db.prepare('SELECT role FROM users WHERE email = ?').get(email).role, 'adopter');
+    assert.equal((await t.row('SELECT role FROM users WHERE email = $1', [email])).role, 'adopter');
   });
 
   test('saves the email in lower case', async () => {
@@ -142,14 +142,14 @@ describe('GET /api/auth/me', () => {
 
   test('401 once the session has expired', async () => {
     const { token, user } = await t.signupAdopter();
-    t.db.prepare("UPDATE sessions SET expires_at = datetime('now', '-1 minute') WHERE user_id = ?").run(user.id);
+    await t.db.query("UPDATE sessions SET expires_at = NOW() - interval '1 minute' WHERE user_id = $1", [user.id]);
     const res = await t.api('GET', '/api/auth/me', { token });
     assert.equal(res.status, 401);
   });
 
   test('only the hash of the token is stored', async () => {
     const { token, user } = await t.signupAdopter();
-    const rows = t.db.prepare('SELECT token_hash FROM sessions WHERE user_id = ?').all(user.id);
+    const { rows } = await t.db.query('SELECT token_hash FROM sessions WHERE user_id = $1', [user.id]);
     assert.ok(rows.length >= 1);
     for (const row of rows) assert.notEqual(row.token_hash, token);
   });

@@ -105,7 +105,7 @@ describe('POST /api/pets (admin only)', () => {
   });
 
   test('400 under sex for any other value, and nothing is saved', async () => {
-    const before = t.db.prepare('SELECT COUNT(*) AS n FROM pets').get().n;
+    const before = Number((await t.row('SELECT COUNT(*) AS n FROM pets')).n);
     for (const sex of ['female', 'M', 'Other']) {
       const res = await t.api('POST', '/api/pets', { token: admin.token, body: { name: 'Bad Sex', species: 'Dog', sex } });
       assert.equal(res.status, 400, sex);
@@ -114,7 +114,7 @@ describe('POST /api/pets (admin only)', () => {
     const number = await t.api('POST', '/api/pets', { token: admin.token, body: { name: 'Bad Sex', species: 'Dog', sex: 1 } });
     assert.equal(number.status, 400);
     assert.deepEqual(number.body.fields, { sex: 'Must be text.' });
-    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM pets').get().n, before);
+    assert.equal(Number((await t.row('SELECT COUNT(*) AS n FROM pets')).n), before);
   });
 
   test('spaces around sex are trimmed, like other text fields', async () => {
@@ -167,7 +167,7 @@ describe('POST /api/pets photo_url (Image URL)', () => {
   });
 
   test('400 under photo_url for anything that is not an https link, and nothing is saved', async () => {
-    const before = t.db.prepare('SELECT COUNT(*) AS n FROM pets').get().n;
+    const before = Number((await t.row('SELECT COUNT(*) AS n FROM pets')).n);
     for (const link of INVALID_PHOTO_URLS) {
       const res = await t.api('POST', '/api/pets', { token: admin.token, body: { name: 'Bad', species: 'Dog', photo_url: link } });
       assert.equal(res.status, 400, link);
@@ -184,7 +184,7 @@ describe('POST /api/pets photo_url (Image URL)', () => {
     assert.equal(notText.status, 400);
     assert.deepEqual(notText.body.fields, { photo_url: 'Must be text.' });
 
-    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM pets').get().n, before);
+    assert.equal(Number((await t.row('SELECT COUNT(*) AS n FROM pets')).n), before);
   });
 });
 
@@ -193,7 +193,7 @@ describe('admin role is checked on every request', () => {
     const demoted = await t.createAdmin();
     assert.equal((await t.api('GET', '/api/inquiries', { token: demoted.token })).status, 200);
 
-    t.db.prepare("UPDATE users SET role = 'adopter' WHERE id = ?").run(demoted.user.id);
+    await t.db.query("UPDATE users SET role = 'adopter' WHERE id = $1", [demoted.user.id]);
     assert.equal((await t.api('GET', '/api/inquiries', { token: demoted.token })).status, 403);
   });
 });

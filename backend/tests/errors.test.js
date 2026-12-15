@@ -12,20 +12,9 @@ after(() => t.stop());
 // the simulated error's own text.
 const LEAK = /at .+\.js:\d+|node_modules|SyntaxError|TypeError|Error:|SIMULATED|<html|<!DOCTYPE/i;
 
-// Makes db.prepare throw for SQL matching `pattern` while `fn` runs, then
-// restores it. The server and the tests share the same db object.
-async function withDatabaseFailure(pattern, fn) {
-  const realPrepare = t.db.prepare;
-  t.db.prepare = function (sql) {
-    if (pattern.test(sql)) throw new Error('SIMULATED database failure in /internal/path/db.js');
-    return realPrepare.call(this, sql);
-  };
-  try {
-    return await fn();
-  } finally {
-    t.db.prepare = realPrepare;
-  }
-}
+// Makes queries matching `pattern` fail while `fn` runs, then restores them.
+const withDatabaseFailure = (pattern, fn) =>
+  t.failQueries(pattern, fn, 'SIMULATED database failure in /internal/path/db.js');
 
 async function postRaw(path, rawBody) {
   const res = await fetch(t.base + path, {

@@ -29,8 +29,8 @@ async function apply(petId, name) {
 }
 const decide = (id, status, token = admin.token) =>
   t.api('PATCH', `/api/inquiries/${id}`, { token, body: status === undefined ? {} : { status } });
-const inquiryStatus = (id) => t.db.prepare('SELECT status FROM inquiries WHERE id = ?').get(id).status;
-const petStatus = (id) => t.db.prepare('SELECT status FROM pets WHERE id = ?').get(id).status;
+const inquiryStatus = async (id) => (await t.row('SELECT status FROM inquiries WHERE id = $1', [id])).status;
+const petStatus = async (id) => (await t.row('SELECT status FROM pets WHERE id = $1', [id])).status;
 
 describe('PATCH /api/inquiries/:id: who can call it', () => {
   test('401 when signed out', async () => {
@@ -38,7 +38,7 @@ describe('PATCH /api/inquiries/:id: who can call it', () => {
     const res = await decide(id, 'approved', null);
     assert.equal(res.status, 401);
     assert.deepEqual(res.body, { error: 'Please sign in.' });
-    assert.equal(inquiryStatus(id), 'pending');
+    assert.equal(await inquiryStatus(id), 'pending');
   });
 
   test('403 for an adopter', async () => {
@@ -46,7 +46,7 @@ describe('PATCH /api/inquiries/:id: who can call it', () => {
     const res = await decide(id, 'approved', adopter.token);
     assert.equal(res.status, 403);
     assert.deepEqual(res.body, { error: 'Admins only.' });
-    assert.equal(inquiryStatus(id), 'pending');
+    assert.equal(await inquiryStatus(id), 'pending');
   });
 });
 
@@ -58,7 +58,7 @@ describe('PATCH /api/inquiries/:id: invalid requests', () => {
       assert.equal(res.status, 400, `status ${JSON.stringify(status)}`);
       assert.deepEqual(res.body.fields, { status: 'Must be approved or denied.' });
     }
-    assert.equal(inquiryStatus(id), 'pending');
+    assert.equal(await inquiryStatus(id), 'pending');
   });
 
   test('404 for an application that does not exist', async () => {
@@ -90,10 +90,10 @@ describe('approving and denying', () => {
     assert.deepEqual(res.body.autoDenied, [ben, cal]);
     approvedReply = res.body.application;
 
-    assert.equal(petStatus(1), 'adopted');
-    assert.equal(inquiryStatus(ben), 'denied');
-    assert.equal(inquiryStatus(cal), 'denied');
-    assert.equal(inquiryStatus(dee), 'pending', 'applications for other pets are not touched');
+    assert.equal(await petStatus(1), 'adopted');
+    assert.equal(await inquiryStatus(ben), 'denied');
+    assert.equal(await inquiryStatus(cal), 'denied');
+    assert.equal(await inquiryStatus(dee), 'pending', 'applications for other pets are not touched');
   });
 
   test('the returned application matches its row in GET /api/inquiries', async () => {
@@ -107,7 +107,7 @@ describe('approving and denying', () => {
     assert.equal(res.status, 200);
     assert.equal(res.body.application.status, 'denied');
     assert.deepEqual(res.body.autoDenied, []);
-    assert.equal(petStatus(2), 'available');
+    assert.equal(await petStatus(2), 'available');
   });
 
   test('409: decisions are final', async () => {
@@ -116,24 +116,24 @@ describe('approving and denying', () => {
       assert.equal(res.status, 409);
       assert.deepEqual(res.body, { error: `This application has already been ${was}.` });
     }
-    assert.equal(inquiryStatus(ana), 'approved');
-    assert.equal(inquiryStatus(ben), 'denied');
+    assert.equal(await inquiryStatus(ana), 'approved');
+    assert.equal(await inquiryStatus(ben), 'denied');
   });
 
   test('409: a pending application for an adopted pet cannot be approved, but can be denied', async () => {
     // The API refuses applications for adopted pets, so add one directly.
-    const eve = Number(t.db.prepare(
-      "INSERT INTO inquiries (pet_id, name, email, phone, city, housing, reason) VALUES (1, 'Eve', 'eve@cloudpaw.test', '614-555-0100', 'Columbus', 'House', 'R')"
-    ).run().lastInsertRowid);
+    const eve = (await t.row(
+      "INSERT INTO inquiries (pet_id, name, email, phone, city, housing, reason) VALUES (1, 'Eve', 'eve@cloudpaw.test', '614-555-0100', 'Columbus', 'House', 'R') RETURNING id"
+    )).id;
 
     const approve = await decide(eve, 'approved');
     assert.equal(approve.status, 409);
     assert.deepEqual(approve.body, { error: 'This pet has already been adopted.' });
-    assert.equal(inquiryStatus(eve), 'pending');
+    assert.equal(await inquiryStatus(eve), 'pending');
 
     const deny = await decide(eve, 'denied');
     assert.equal(deny.status, 200);
-    assert.equal(inquiryStatus(eve), 'denied');
+    assert.equal(await inquiryStatus(eve), 'denied');
   });
 
   test('if saving fails part-way, nothing is changed (one transaction)', async (ctx) => {
@@ -142,23 +142,13 @@ describe('approving and denying', () => {
     const gus = await apply(3, 'Gus'); // Bella
 
     // Fail on the last step, after the pet and the other application were updated.
-    const realPrepare = t.db.prepare;
-    t.db.prepare = function (sql) {
-      if (sql.startsWith('UPDATE inquiries SET status = ? WHERE id = ?')) throw new Error('simulated failure');
-      return realPrepare.call(this, sql);
-    };
-    let res;
-    try {
-      res = await decide(fay, 'approved');
-    } finally {
-      t.db.prepare = realPrepare;
-    }
+    const res = await t.failQueries(/^UPDATE inquiries SET status = \$1 WHERE id = \$2/, () => decide(fay, 'approved'));
 
     assert.equal(res.status, 500);
     assert.deepEqual(res.body, { error: 'Could not update the application. Please try again later.' });
-    assert.equal(petStatus(3), 'available', 'pet change rolled back');
-    assert.equal(inquiryStatus(fay), 'pending');
-    assert.equal(inquiryStatus(gus), 'pending', 'auto-deny rolled back');
+    assert.equal(await petStatus(3), 'available', 'pet change rolled back');
+    assert.equal(await inquiryStatus(fay), 'pending');
+    assert.equal(await inquiryStatus(gus), 'pending', 'auto-deny rolled back');
   });
 });
 
@@ -186,7 +176,7 @@ describe('adopted pets (Luna was adopted above)', () => {
   });
 
   test('POST /api/inquiries refuses an adopted pet with a 400 under petId', async () => {
-    const before = t.db.prepare('SELECT COUNT(*) AS n FROM inquiries').get().n;
+    const before = Number((await t.row('SELECT COUNT(*) AS n FROM inquiries')).n);
     const res = await t.api('POST', '/api/inquiries', {
       body: {
         petId: '1', name: 'Late', email: 'late@cloudpaw.test', phone: '614-555-0100',
@@ -195,7 +185,7 @@ describe('adopted pets (Luna was adopted above)', () => {
     });
     assert.equal(res.status, 400);
     assert.deepEqual(res.body.fields, { petId: 'This pet is no longer available for adoption.' });
-    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM inquiries').get().n, before);
+    assert.equal(Number((await t.row('SELECT COUNT(*) AS n FROM inquiries')).n), before);
   });
 
   test('available pets still take applications', async () => {
