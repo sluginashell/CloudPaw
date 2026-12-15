@@ -14,7 +14,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const { startTestServer } = require('./helpers');
 
 const BACKEND = path.join(__dirname, '..');
-const SETTINGS = ['PORT', 'HOST', 'NODE_ENV', 'ALLOWED_ORIGIN', 'LOG_REQUESTS'];
+const SETTINGS = ['PORT', 'HOST', 'NODE_ENV', 'ALLOWED_ORIGIN', 'LOG_REQUESTS', 'TRUST_PROXY'];
 
 let t;
 before(async () => { t = await startTestServer(); });
@@ -69,7 +69,7 @@ describe('settings', () => {
   test('every setting can be changed, and ALLOWED_ORIGIN is tidied', () => {
     const { status, config } = readConfig({
       PORT: '8080', HOST: '127.0.0.1', NODE_ENV: 'production', LOG_REQUESTS: 'off',
-      ALLOWED_ORIGIN: ' http://localhost:3000 ,https://D1234.CloudFront.net/ ',
+      ALLOWED_ORIGIN: ' http://localhost:3000 ,https://D1234.CloudFront.net/ ', TRUST_PROXY: '2',
     });
     assert.equal(status, 0);
     assert.deepEqual(config, {
@@ -78,7 +78,15 @@ describe('settings', () => {
       host: '127.0.0.1',
       nodeEnv: 'production',
       allowedOrigins: ['http://localhost:3000', 'https://d1234.cloudfront.net'],
+      trustProxy: 2,
     });
+  });
+
+  test('TRUST_PROXY: unset or 0 means off; 1 and 2 are kept', () => {
+    assert.equal(readConfig({ TRUST_PROXY: '0' }).config.trustProxy, undefined);
+    assert.equal(readConfig({ TRUST_PROXY: '' }).config.trustProxy, undefined);
+    assert.equal(readConfig({ TRUST_PROXY: '1' }).config.trustProxy, 1);
+    assert.equal(readConfig({ TRUST_PROXY: ' 2 ' }).config.trustProxy, 2);
   });
 
   test('LOG_REQUESTS accepts true/false, 1/0, yes/no, on/off in any case', () => {
@@ -95,6 +103,10 @@ describe('settings', () => {
       [{ LOG_REQUESTS: 'maybe' }, 'LOG_REQUESTS must be true or false (got "maybe").'],
       [{ ALLOWED_ORIGIN: ',' }, 'ALLOWED_ORIGIN is set but lists no addresses.'],
     ];
+    // "true" would trust any X-Forwarded-For a visitor sends, so only numbers.
+    for (const value of ['true', 'yes', '-1', '1.5', 'loopback']) {
+      cases.push([{ TRUST_PROXY: value }, `TRUST_PROXY must be the number of proxies in front of the server, e.g. 1 or 2 (got "${value}").`]);
+    }
     for (const entry of ['d1234.cloudfront.net', 'https://site.com/app', 'ftp://x.com', 'https://a.com?x=1']) {
       cases.push([{ ALLOWED_ORIGIN: entry }, `with no path (got "${entry}").`]);
     }

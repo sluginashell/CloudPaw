@@ -8,14 +8,14 @@ const auth = require('./auth');
 
 /* ---------- Settings ---------- */
 // Everything that differs between running locally and on AWS comes from
-// environment variables. Unset means today's local behavior. (The PG* and
+// environment variables. Unset means local behavior. (The PG* and
 // DB_SCHEMA settings are read in db.js; the RATE_LIMIT_* values are read with
 // the rate limits below.)
 // An invalid value stops the server at startup with a clear message, instead
 // of quietly running with a setting nobody intended.
 
-// PORT: where `npm start` listens (0 lets the operating system pick).
-// Not used on Lambda, where API Gateway calls the app directly.
+// PORT: where `npm start` listens (0 lets the operating system pick). On AWS
+// the load balancer sends requests to this port.
 function readPort(raw) {
   if (raw === undefined || raw === '') return 3000;
   if (!/^\d+$/.test(raw) || Number(raw) > 65535) {
@@ -27,7 +27,8 @@ function readPort(raw) {
 // ALLOWED_ORIGIN: comma-separated list of sites allowed to call the API from a
 // browser, e.g. "http://localhost:3000,https://d1234.cloudfront.net".
 // Unset: any site may (Access-Control-Allow-Origin: *). On AWS, set it to the
-// CloudFront address so only the real site can call the API.
+// frontend's address (S3 website or CloudFront) so only the real site can
+// call the API.
 function readOrigins(raw) {
   if (raw === undefined || raw.trim() === '') return null;
   const entries = raw.split(',').map((entry) => entry.trim()).filter(Boolean);
@@ -60,17 +61,33 @@ function readOnOff(name, raw, fallback) {
   throw new Error(`${name} must be true or false (got "${raw}").`);
 }
 
+// TRUST_PROXY: how many proxies (load balancer, CloudFront) are in front of
+// the server. Each adds the address it received the request from to the
+// X-Forwarded-For header; Express then takes the visitor's address from the
+// right entry of that header, so req.ip (used for the rate limits) is the
+// visitor, not the load balancer. Unset or 0: no proxy, X-Forwarded-For is
+// ignored. Never more than the real number of proxies, or a visitor could
+// pick their own address by sending that header themselves.
+function readTrustProxy(raw) {
+  if (raw === undefined || raw === '') return undefined;
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new Error(`TRUST_PROXY must be the number of proxies in front of the server, e.g. 1 or 2 (got "${raw}").`);
+  }
+  return Number(raw) || undefined; // 0 = off
+}
+
 const config = {
   logRequests: readOnOff('LOG_REQUESTS', process.env.LOG_REQUESTS, true),
   port: readPort(process.env.PORT),
   // HOST: which network address to listen on. Unset: every interface, IPv4 and
   // IPv6 (Node's default when no host is given). 127.0.0.1 = this computer
-  // only. Not used on Lambda.
+  // only. Leave it unset on AWS so the load balancer can reach the server.
   host: process.env.HOST || undefined,
   // NODE_ENV: "production" makes Express and its libraries use their
   // production settings. API errors never include details either way.
   nodeEnv: process.env.NODE_ENV || 'development',
   allowedOrigins: readOrigins(process.env.ALLOWED_ORIGIN),
+  trustProxy: readTrustProxy(process.env.TRUST_PROXY),
 };
 
 /* ---------- Logging ---------- */
@@ -100,6 +117,7 @@ if (config.nodeEnv === 'production' && !config.allowedOrigins) {
 
 const app = express();
 app.locals.config = config; // for tests
+if (config.trustProxy) app.set('trust proxy', config.trustProxy);
 
 // Request log: one line per /api request when it finishes. First in the chain,
 // so requests rejected early (bad JSON, rate limits, CORS preflights) are
@@ -194,10 +212,11 @@ api.get('/health', async (req, res) => {
 // Each route has its own counter. Defaults can be changed with environment
 // variables (the tests raise them so they don't hit the limits).
 //
-// These counters live in this server's memory, so they only work for a single
-// running server, which is what we have locally. On AWS, Lambda runs many
-// copies of the app that don't share memory, so each copy would keep its own
-// count; there, API Gateway throttling will do this job instead.
+// The counters are per visitor address (req.ip: set TRUST_PROXY behind a load
+// balancer, or every visitor shares the load balancer's address) and live in
+// this server's memory. On AWS each instance keeps its own counts, so with two
+// instances behind the load balancer a visitor can get up to double the limit.
+// Accepted for the demo; a shared store (e.g. Redis) would fix it.
 const RATE_WINDOW_MS = 15 * 60 * 1000;
 
 // A positive whole number from the environment; anything else uses the default.

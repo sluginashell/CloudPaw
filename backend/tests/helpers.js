@@ -84,8 +84,8 @@ async function startTestServer() {
   const base = `http://127.0.0.1:${port}`;
 
   // Sends a request and returns { status, headers, body (parsed JSON or null), text }.
-  async function api(method, urlPath, { token, body } = {}) {
-    const headers = {};
+  async function api(method, urlPath, { token, body, headers: extraHeaders } = {}) {
+    const headers = { ...extraHeaders };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch(base + urlPath, {
@@ -152,7 +152,7 @@ async function startTestServer() {
   // The first row of a query, or undefined; for checking what was saved.
   const row = async (text, params) => (await db.query(text, params)).rows[0];
 
-  return { base, db, schema, row, api, rawGet, uniqueEmail, signupAdopter, createAdmin, failQueries, stop };
+  return { base, db, schema, app, row, api, rawGet, uniqueEmail, signupAdopter, createAdmin, failQueries, stop };
 }
 
 module.exports = { startTestServer };
