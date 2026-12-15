@@ -1,5 +1,5 @@
 CREATE TABLE IF NOT EXISTS pets (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   name TEXT NOT NULL,
   species TEXT,
   breed TEXT,
@@ -11,14 +11,14 @@ CREATE TABLE IF NOT EXISTS pets (
   sex TEXT
 );
 CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   name TEXT NOT NULL,
   email TEXT UNIQUE NOT NULL,
   password_hash TEXT NOT NULL,
   role TEXT DEFAULT 'adopter'
 );
 CREATE TABLE IF NOT EXISTS inquiries (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   pet_id INTEGER NOT NULL REFERENCES pets(id),
   name TEXT NOT NULL,
   email TEXT NOT NULL,
@@ -29,20 +29,25 @@ CREATE TABLE IF NOT EXISTS inquiries (
   other_pets TEXT,
   reason TEXT NOT NULL,
   status TEXT DEFAULT 'pending',
-  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  created_at TIMESTAMPTZ DEFAULT NOW()
 );
 CREATE TABLE IF NOT EXISTS sessions (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),
   token_hash TEXT UNIQUE NOT NULL,
-  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-  expires_at TEXT NOT NULL
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   name TEXT NOT NULL,
   email TEXT NOT NULL,
   message TEXT NOT NULL,
   status TEXT DEFAULT 'new',
-  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- CREATE TABLE IF NOT EXISTS never changes a table that already exists, so a
+-- column added to a table above must also be added here for older databases.
+ALTER TABLE pets ADD COLUMN IF NOT EXISTS location TEXT;
+ALTER TABLE pets ADD COLUMN IF NOT EXISTS sex TEXT; -- Male, Female or Unknown; empty = not recorded yet

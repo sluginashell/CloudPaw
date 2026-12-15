@@ -8,8 +8,9 @@ const auth = require('./auth');
 
 /* ---------- Settings ---------- */
 // Everything that differs between running locally and on AWS comes from
-// environment variables. Unset means today's local behavior. (DB_PATH is read
-// in db.js; the RATE_LIMIT_* values are read with the rate limits below.)
+// environment variables. Unset means today's local behavior. (The PG* and
+// DB_SCHEMA settings are read in db.js; the RATE_LIMIT_* values are read with
+// the rate limits below.)
 // An invalid value stops the server at startup with a clear message, instead
 // of quietly running with a setting nobody intended.
 
@@ -753,6 +754,16 @@ if (require.main === module) {
     const shown = !host || host === '0.0.0.0' || host === '::' ? 'localhost' : host.includes(':') ? `[${host}]` : host;
     console.log(`CloudPaw on http://${shown}:${server.address().port} (API at /api)`);
   };
-  // No host given = every interface, IPv4 and IPv6.
-  const server = host ? app.listen(port, host, onListening) : app.listen(port, onListening);
+  // Create the tables first, so the first request never finds them missing.
+  let server;
+  db.init().then(
+    () => {
+      // No host given = every interface, IPv4 and IPv6.
+      server = host ? app.listen(port, host, onListening) : app.listen(port, onListening);
+    },
+    (err) => {
+      console.error('Could not set up the database:', err.message);
+      process.exit(1);
+    },
+  );
 }
