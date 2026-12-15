@@ -1,7 +1,8 @@
 /* =============================================================================
    CloudPaw — load the sample pets from backend/data/pets.json
 
-   Usage (from the backend folder):  node seed.js
+   Usage (from the backend folder):  node --env-file-if-exists=.env seed.js
+   (creates the tables first if they don't exist yet)
 
    Safe to run more than once. For each pet in backend/data/pets.json, matched by name:
      - not in the database yet: it's added
@@ -9,6 +10,9 @@
        the file. Values that are already set are never changed, so edits made
        on the site are kept.
    Everything runs in one transaction: if anything fails, nothing is changed.
+
+   Can also be required: exports seed(), which returns the counts and leaves
+   the connection pool open (the tests use this).
    ============================================================================= */
 
 const db = require('./db');
@@ -19,16 +23,16 @@ const pets = Array.isArray(raw) ? raw : raw.pets;
 const FILLABLE = ['age', 'sex', 'location'];
 const isEmpty = (value) => value === null || value === undefined || value === '';
 
-const findByName = db.prepare('SELECT id, age, sex, location FROM pets WHERE name = ?');
-const insert = db.prepare(`INSERT INTO pets
+const FIND_BY_NAME = 'SELECT id, age, sex, location FROM pets WHERE name = $1 ORDER BY id';
+const INSERT = `INSERT INTO pets
   (name, species, breed, age, sex, description, photo_url, location)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`;
 // COALESCE keeps the current value unless it's empty.
-const fillMissing = db.prepare(`UPDATE pets SET
-  age = COALESCE(age, ?),
-  sex = COALESCE(NULLIF(sex, ''), ?),
-  location = COALESCE(NULLIF(location, ''), ?)
-  WHERE id = ?`);
+const FILL_MISSING = `UPDATE pets SET
+  age = COALESCE(age, $1),
+  sex = COALESCE(NULLIF(sex, ''), $2),
+  location = COALESCE(NULLIF(location, ''), $3)
+  WHERE id = $4`;
 
 // One pet from the file, in database columns (accepts a few older field names).
 function fromFile(p) {
@@ -44,30 +48,50 @@ function fromFile(p) {
   };
 }
 
-const seed = db.transaction(() => {
-  const counts = { added: 0, updated: 0, unchanged: 0 };
-  for (const pet of pets.map(fromFile)) {
-    const existing = findByName.all(pet.name);
-    if (existing.length === 0) {
-      insert.run(pet.name, pet.species, pet.breed, pet.age, pet.sex, pet.description, pet.photo_url, pet.location);
-      counts.added++;
-      continue;
-    }
-    for (const row of existing) {
-      const fills = FILLABLE.filter((column) => isEmpty(row[column]) && !isEmpty(pet[column]));
-      if (fills.length) {
-        fillMissing.run(pet.age, pet.sex, pet.location, row.id);
-        counts.updated++;
-      } else {
-        counts.unchanged++;
+function seed() {
+  return db.transaction(async (client) => {
+    const counts = { added: 0, updated: 0, unchanged: 0 };
+    for (const pet of pets.map(fromFile)) {
+      const { rows: existing } = await client.query(FIND_BY_NAME, [pet.name]);
+      if (existing.length === 0) {
+        await client.query(INSERT, [
+          pet.name, pet.species, pet.breed, pet.age, pet.sex, pet.description, pet.photo_url, pet.location,
+        ]);
+        counts.added++;
+        continue;
+      }
+      for (const row of existing) {
+        const fills = FILLABLE.filter((column) => isEmpty(row[column]) && !isEmpty(pet[column]));
+        if (fills.length) {
+          await client.query(FILL_MISSING, [pet.age, pet.sex, pet.location, row.id]);
+          counts.updated++;
+        } else {
+          counts.unchanged++;
+        }
       }
     }
-  }
-  return counts;
-});
+    return counts;
+  });
+}
 
-const { added, updated, unchanged } = seed();
-console.log(
-  `Seeded pets from backend/data/pets.json: ${added} added, ${updated} updated ` +
-  `(missing age, sex or location filled in), ${unchanged} already up to date.`
-);
+async function main() {
+  try {
+    await db.init();
+    const { added, updated, unchanged } = await seed();
+    console.log(
+      `Seeded pets from backend/data/pets.json: ${added} added, ${updated} updated ` +
+      `(missing age, sex or location filled in), ${unchanged} already up to date.`
+    );
+  } finally {
+    await db.pool.end();
+  }
+}
+
+module.exports = { seed };
+
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  });
+}

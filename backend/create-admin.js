@@ -2,7 +2,7 @@
    CloudPaw — create or reset an admin account
 
    Usage (from the backend folder):
-     node create-admin.js <email> <name>
+     node --env-file-if-exists=.env create-admin.js <email> <name>
 
    Asks for the password without showing it, then:
      - no user with that email: creates one with role "admin"
@@ -14,6 +14,8 @@
    Passwords are hashed with hashPassword from auth.js, exactly like sign-up.
    In a terminal you're asked twice; if the password is piped in instead
    (echo "..." | node create-admin.js ...), the first line is used once.
+   Creates the tables first if they don't exist yet. The lookup and the change
+   run in one transaction.
    ============================================================================= */
 
 const readline = require('readline');
@@ -90,27 +92,34 @@ async function main() {
   if (email.length > EMAIL_MAX || !EMAIL_PATTERN.test(email)) fail('Enter a valid email address.');
   if (name.length > NAME_MAX) fail(`Name must be ${NAME_MAX} characters or fewer.`);
 
+  // Before asking for the password, so a database that can't be reached is
+  // reported before anything is typed.
+  await db.init();
+
   const password = await getPassword();
   if (password.length < PASSWORD_MIN) fail(`Password must be at least ${PASSWORD_MIN} characters.`);
   if (password.length > PASSWORD_MAX) fail(`Password must be ${PASSWORD_MAX} characters or fewer.`);
 
   const passwordHash = await hashPassword(password);
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
 
-  if (existing) {
-    db.transaction(() => {
-      db.prepare("UPDATE users SET name = ?, password_hash = ?, role = 'admin' WHERE id = ?")
-        .run(name, passwordHash, existing.id);
-      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(existing.id);
-    })();
-    console.log(`Updated ${email} (id ${existing.id}): role admin, password reset, old sessions signed out.`);
-  } else {
-    const { lastInsertRowid } = db
-      .prepare("INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'admin')")
-      .run(name, email, passwordHash);
-    console.log(`Created admin ${email} (id ${lastInsertRowid}).`);
-  }
-  db.close();
+  const message = await db.transaction(async (client) => {
+    const { rows } = await client.query('SELECT id FROM users WHERE email = $1 FOR UPDATE', [email]);
+    const existing = rows[0];
+    if (existing) {
+      await client.query("UPDATE users SET name = $1, password_hash = $2, role = 'admin' WHERE id = $3", [
+        name, passwordHash, existing.id,
+      ]);
+      await client.query('DELETE FROM sessions WHERE user_id = $1', [existing.id]);
+      return `Updated ${email} (id ${existing.id}): role admin, password reset, old sessions signed out.`;
+    }
+    const inserted = await client.query(
+      "INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, 'admin') RETURNING id",
+      [name, email, passwordHash]
+    );
+    return `Created admin ${email} (id ${inserted.rows[0].id}).`;
+  });
+  console.log(message);
+  await db.pool.end();
 }
 
 main().catch((err) => {

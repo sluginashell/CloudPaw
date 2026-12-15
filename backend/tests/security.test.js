@@ -103,7 +103,7 @@ describe('HTML in form fields is stored as plain text', () => {
     assert.equal(created.status, 201);
 
     // Stored exactly as typed: not stripped, not run, not double-escaped.
-    const row = t.db.prepare('SELECT name, reason FROM inquiries WHERE id = ?').get(created.body.id);
+    const row = await t.row('SELECT name, reason FROM inquiries WHERE id = $1', [created.body.id]);
     assert.equal(row.name, html);
     assert.equal(row.reason, html);
 

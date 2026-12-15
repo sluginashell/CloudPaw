@@ -1,7 +1,10 @@
 # Lint and test every push and pull request to main. Nothing is deployed from
-# here: the frontend moves to S3 + CloudFront and the backend to API Gateway +
-# Lambda, and their deploy jobs come with that migration. (The old GitHub Pages
-# deploy was removed: the site there could never reach an API.)
+# here yet: the frontend moves to S3 + CloudFront and the backend to EC2 with a
+# Postgres database (RDS), and their deploy jobs come with that migration. (The
+# old GitHub Pages deploy was removed: the site there could never reach an API.)
+#
+# The backend tests need a real Postgres: the test job starts one as a service
+# container. Each test file creates and drops its own "test_<pid>" schema.
 name: CI
 
 on:
@@ -26,6 +29,29 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: devpass
+          POSTGRES_DB: cloudpaw
+        ports:
+          - 5432:5432
+        # Wait until Postgres accepts connections before the steps run.
+        options: >-
+          --health-cmd "pg_isready -U postgres -d cloudpaw"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    # Read by pg in the tests (there's no .env in CI). Throwaway CI-only
+    # credentials, the same as backend/.env.example.
+    env:
+      PGHOST: localhost
+      PGPORT: 5432
+      PGUSER: postgres
+      PGPASSWORD: devpass
+      PGDATABASE: cloudpaw
     defaults:
       run:
         working-directory: backend

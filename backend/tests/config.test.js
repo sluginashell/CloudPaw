@@ -3,36 +3,28 @@
 // ALLOWED_ORIGIN is set here, before the app loads; this file runs in its own
 // process, so the other test files keep the default (any origin). Defaults,
 // other values and startup are checked by running the server as a separate
-// program with a clean environment and a temporary database.
+// program with a clean environment and this file's test schema.
 process.env.ALLOWED_ORIGIN = 'http://localhost:3000, https://d1234.cloudfront.net/';
 
 const { describe, test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { spawn, spawnSync } = require('node:child_process');
 const { startTestServer } = require('./helpers');
 
 const BACKEND = path.join(__dirname, '..');
-const SETTINGS = ['PORT', 'HOST', 'NODE_ENV', 'ALLOWED_ORIGIN', 'LOG_REQUESTS'];
+const SETTINGS = ['PORT', 'HOST', 'NODE_ENV', 'ALLOWED_ORIGIN', 'LOG_REQUESTS', 'TRUST_PROXY'];
 
 let t;
-let dir;
-before(async () => {
-  t = await startTestServer();
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudpaw-config-test-'));
-});
-after(async () => {
-  await t.stop();
-  fs.rmSync(dir, { recursive: true, force: true });
-});
+before(async () => { t = await startTestServer(); });
+after(() => t.stop());
 
 // The environment for a separate server process: none of the settings from
-// this process or the terminal, a temporary database, plus `extra`.
+// this process or the terminal, plus `extra`. It keeps the PG* connection
+// settings and DB_SCHEMA, so it uses this file's test schema (dropped by stop()).
 function childEnv(extra = {}) {
-  const env = { ...process.env, DB_PATH: path.join(dir, 'child.db') };
+  const env = { ...process.env, DB_SCHEMA: t.schema };
   for (const name of SETTINGS) delete env[name];
   return { ...env, ...extra };
 }
@@ -77,7 +69,7 @@ describe('settings', () => {
   test('every setting can be changed, and ALLOWED_ORIGIN is tidied', () => {
     const { status, config } = readConfig({
       PORT: '8080', HOST: '127.0.0.1', NODE_ENV: 'production', LOG_REQUESTS: 'off',
-      ALLOWED_ORIGIN: ' http://localhost:3000 ,https://D1234.CloudFront.net/ ',
+      ALLOWED_ORIGIN: ' http://localhost:3000 ,https://D1234.CloudFront.net/ ', TRUST_PROXY: '2',
     });
     assert.equal(status, 0);
     assert.deepEqual(config, {
@@ -86,7 +78,15 @@ describe('settings', () => {
       host: '127.0.0.1',
       nodeEnv: 'production',
       allowedOrigins: ['http://localhost:3000', 'https://d1234.cloudfront.net'],
+      trustProxy: 2,
     });
+  });
+
+  test('TRUST_PROXY: unset or 0 means off; 1 and 2 are kept', () => {
+    assert.equal(readConfig({ TRUST_PROXY: '0' }).config.trustProxy, undefined);
+    assert.equal(readConfig({ TRUST_PROXY: '' }).config.trustProxy, undefined);
+    assert.equal(readConfig({ TRUST_PROXY: '1' }).config.trustProxy, 1);
+    assert.equal(readConfig({ TRUST_PROXY: ' 2 ' }).config.trustProxy, 2);
   });
 
   test('LOG_REQUESTS accepts true/false, 1/0, yes/no, on/off in any case', () => {
@@ -103,6 +103,10 @@ describe('settings', () => {
       [{ LOG_REQUESTS: 'maybe' }, 'LOG_REQUESTS must be true or false (got "maybe").'],
       [{ ALLOWED_ORIGIN: ',' }, 'ALLOWED_ORIGIN is set but lists no addresses.'],
     ];
+    // "true" would trust any X-Forwarded-For a visitor sends, so only numbers.
+    for (const value of ['true', 'yes', '-1', '1.5', 'loopback']) {
+      cases.push([{ TRUST_PROXY: value }, `TRUST_PROXY must be the number of proxies in front of the server, e.g. 1 or 2 (got "${value}").`]);
+    }
     for (const entry of ['d1234.cloudfront.net', 'https://site.com/app', 'ftp://x.com', 'https://a.com?x=1']) {
       cases.push([{ ALLOWED_ORIGIN: entry }, `with no path (got "${entry}").`]);
     }

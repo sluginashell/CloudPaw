@@ -49,6 +49,17 @@ describe('POST /api/auth/login', () => {
     const right = await t.api('POST', '/api/auth/login', { body: { email: admin.email, password: admin.password } });
     assert.equal(right.status, 429);
   });
+
+  test('without TRUST_PROXY, a made-up X-Forwarded-For doesn\'t get around the limit', async (ctx) => {
+    // express-rate-limit warns about the unexpected header; keep it out of the output.
+    ctx.mock.method(console, 'error', () => {});
+    ctx.mock.method(console, 'warn', () => {});
+    const res = await t.api('POST', '/api/auth/login', {
+      body: { email: 'nobody@cloudpaw.test', password: 'wrong-password' },
+      headers: { 'X-Forwarded-For': '203.0.113.99' },
+    });
+    assert.equal(res.status, 429, 'still counted as the same visitor');
+  });
 });
 
 describe('POST /api/auth/signup', () => {

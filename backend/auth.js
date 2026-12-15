@@ -73,13 +73,14 @@ const dummyHash = () => (dummyHashPromise ??= hashPassword(crypto.randomBytes(16
 const hashToken = (token) => crypto.createHash('sha256').update(token).digest('hex');
 
 // Creates a session and returns the raw token (the only time it exists unhashed).
-function createSession(userId) {
-  db.prepare("DELETE FROM sessions WHERE expires_at <= datetime('now')").run();
+async function createSession(userId) {
+  await db.query('DELETE FROM sessions WHERE expires_at <= NOW()');
   const token = crypto.randomBytes(32).toString('base64url');
-  db.prepare(
+  await db.query(
     `INSERT INTO sessions (user_id, token_hash, expires_at)
-     VALUES (?, ?, datetime('now', ?))`
-  ).run(userId, hashToken(token), `+${SESSION_DAYS} days`);
+     VALUES ($1, $2, NOW() + make_interval(days => $3))`,
+    [userId, hashToken(token), SESSION_DAYS]
+  );
   return token;
 }
 
@@ -89,13 +90,15 @@ function getToken(req) {
 }
 
 // Returns the signed-in user for a token, or null if missing, unknown, or expired.
-function getSessionUser(token) {
+async function getSessionUser(token) {
   if (!token) return null;
-  return db.prepare(
+  const { rows } = await db.query(
     `SELECT u.id, u.name, u.email, u.role
      FROM sessions s JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = ? AND s.expires_at > datetime('now')`
-  ).get(hashToken(token)) || null;
+     WHERE s.token_hash = $1 AND s.expires_at > NOW()`,
+    [hashToken(token)]
+  );
+  return rows[0] || null;
 }
 
 // The only user fields ever sent to the browser (never password_hash).
@@ -103,15 +106,17 @@ const publicUser = ({ id, name, email, role }) => ({ id, name, email, role });
 
 /* ---------- Middleware ---------- */
 
-function requireAuth(req, res, next) {
-  const user = getSessionUser(getToken(req));
+// Async: Express 5 passes a rejected promise (e.g. database down) to the
+// error handler, which answers 500.
+async function requireAuth(req, res, next) {
+  const user = await getSessionUser(getToken(req));
   if (!user) return res.status(401).json({ error: 'Please sign in.' });
   req.user = user;
   next();
 }
 
 function requireAdmin(req, res, next) {
-  requireAuth(req, res, () => {
+  return requireAuth(req, res, () => {
     if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admins only.' });
     next();
   });
@@ -160,23 +165,25 @@ router.post('/signup', async (req, res) => {
       error: 'An account with that email already exists.',
       fields: { email: 'An account with that email already exists.' },
     });
-  if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(values.email)) return taken();
+  const existing = await db.query('SELECT 1 FROM users WHERE email = $1', [values.email]);
+  if (existing.rows.length) return taken();
 
   const passwordHash = await hashPassword(values.password);
   let userId;
   try {
     // role is never taken from the request; new accounts are always adopters.
-    userId = Number(
-      db.prepare("INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'adopter')")
-        .run(values.name, values.email, passwordHash).lastInsertRowid
+    const { rows } = await db.query(
+      "INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, 'adopter') RETURNING id",
+      [values.name, values.email, passwordHash]
     );
+    userId = rows[0].id;
   } catch (err) {
-    // Two sign-ups with the same email at the same moment.
-    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return taken();
+    // Two sign-ups with the same email at the same moment (23505 = unique_violation).
+    if (err.code === '23505') return taken();
     throw err;
   }
 
-  const token = createSession(userId);
+  const token = await createSession(userId);
   res.status(201).json({
     user: publicUser({ id: userId, name: values.name, email: values.email, role: 'adopter' }),
     token,
@@ -195,21 +202,22 @@ router.post('/login', async (req, res) => {
 
   // Same message for unknown email and wrong password, so this route can't be
   // used to find out who has an account. Over-long passwords simply fail.
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+  const { rows } = await db.query('SELECT * FROM users WHERE email = $1', [email]);
+  const user = rows[0];
   const ok = password.length <= PASSWORD_MAX &&
     (await verifyPassword(password, user ? user.password_hash : await dummyHash()));
   if (!user || !ok) {
     return res.status(401).json({ error: 'Email or password is incorrect.' });
   }
 
-  res.json({ user: publicUser(user), token: createSession(user.id) });
+  res.json({ user: publicUser(user), token: await createSession(user.id) });
 });
 
 // POST /auth/logout -> 204. Ends the current session; succeeds even if it
 // was already gone, so the browser can always clear its token.
-router.post('/logout', (req, res) => {
+router.post('/logout', async (req, res) => {
   const token = getToken(req);
-  if (token) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token));
+  if (token) await db.query('DELETE FROM sessions WHERE token_hash = $1', [hashToken(token)]);
   res.status(204).end();
 });
 

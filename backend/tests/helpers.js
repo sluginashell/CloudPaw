@@ -2,28 +2,48 @@
    Shared test setup.
 
    startTestServer() gives each test file its own throwaway copy of the app:
-     1. creates a temporary folder with an empty database file
-     2. points DB_PATH at it BEFORE the app is loaded, so the real
-        backend/cloudpaw.db is never opened
+     1. sets DB_SCHEMA to "test_<process id>" BEFORE the app is loaded, so every
+        query runs in that schema and real data in "public" is never touched
+     2. creates the schema (dropping a leftover one with the same name first),
+        then the tables with db.init()
      3. seeds it with the real seed.js (the 6 pets from backend/data/pets.json)
      4. starts the app on a free port (port 0 = let the OS pick)
-   stop() closes the server and database and deletes the temporary folder.
+   stop() closes the server, drops the schema with everything in it and ends
+   the connection pool.
 
-   node --test runs each test file in its own process, so each file gets its
-   own fresh database and its own port.
+   The connection itself comes from the PG* environment variables (backend/.env
+   locally, the workflow in CI). node --test runs each test file in its own
+   process, so each file gets its own schema and its own port.
    ============================================================================= */
 
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const http = require('node:http');
 
-const REAL_DB = path.join(__dirname, '..', 'cloudpaw.db');
+// Makes every query whose SQL matches `pattern` fail with `message` while
+// `fn` runs, then restores normal behavior. Patches pg's Client, which every
+// query goes through (db.query, db.transaction and the pool alike), so the
+// server and the tests are affected the same way.
+async function failQueries(pattern, fn, message = 'SIMULATED database failure') {
+  const proto = require('pg').Client.prototype;
+  const realQuery = proto.query;
+  proto.query = function (config, values, callback) {
+    const text = typeof config === 'string' ? config : config && config.text;
+    if (typeof text === 'string' && pattern.test(text)) {
+      const err = new Error(message);
+      const cb = typeof values === 'function' ? values : callback;
+      if (typeof cb === 'function') return void process.nextTick(cb, err); // pg-pool calls it this way
+      return Promise.reject(err);
+    }
+    return realQuery.apply(this, arguments);
+  };
+  try {
+    return await fn();
+  } finally {
+    proto.query = realQuery;
+  }
+}
 
 async function startTestServer() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudpaw-test-'));
-  const dbPath = path.join(dir, 'test.db');
-  process.env.DB_PATH = dbPath;
+  process.env.DB_SCHEMA = `test_${process.pid}`;
 
   // The tests sign up and sign in many times from the same address within
   // seconds, so raise the rate limits for them. Only when not already set: a
@@ -34,21 +54,27 @@ async function startTestServer() {
   // No request log lines in the test output, unless a test file turns them on.
   process.env.LOG_REQUESTS ??= 'false';
 
-  const db = require('../db');
-  // Safety check: stop if the app opened anything other than the temporary
-  // file (e.g. db.js was loaded before DB_PATH was set).
-  if (path.resolve(db.name) !== path.resolve(dbPath) || path.resolve(db.name) === path.resolve(REAL_DB)) {
-    throw new Error(`Refusing to run tests: database is ${db.name}, expected ${dbPath}`);
+  // Safety check before anything is created or dropped: only ever a test_
+  // schema, never "public" or a real one.
+  const schema = process.env.DB_SCHEMA;
+  if (!/^test_[a-z0-9_]+$/.test(schema)) {
+    throw new Error(`Refusing to run tests: DB_SCHEMA is "${schema}", expected one starting with "test_"`);
   }
 
-  // seed.js runs when loaded; hide its summary line from test output.
-  const log = console.log;
-  console.log = () => {};
-  try {
-    require('../seed');
-  } finally {
-    console.log = log;
+  // And confirm the app's connections really use it (e.g. db.js wasn't loaded
+  // earlier, before DB_SCHEMA was set), still before changing anything.
+  const db = require('../db');
+  const { rows } = await db.query("SELECT current_setting('search_path') AS path");
+  if (rows[0].path !== schema) {
+    await db.pool.end();
+    throw new Error(`Refusing to run tests: queries use search_path "${rows[0].path}", expected "${schema}"`);
   }
+
+  await db.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+  await db.query(`CREATE SCHEMA ${schema}`);
+  await db.init();
+
+  await require('../seed').seed();
 
   const app = require('../server');
   const server = await new Promise((resolve) => {
@@ -58,8 +84,8 @@ async function startTestServer() {
   const base = `http://127.0.0.1:${port}`;
 
   // Sends a request and returns { status, headers, body (parsed JSON or null), text }.
-  async function api(method, urlPath, { token, body } = {}) {
-    const headers = {};
+  async function api(method, urlPath, { token, body, headers: extraHeaders } = {}) {
+    const headers = { ...extraHeaders };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch(base + urlPath, {
@@ -108,8 +134,9 @@ async function startTestServer() {
     const { hashPassword } = require('../auth');
     const email = uniqueEmail('admin');
     const password = 'admin-password-123';
-    db.prepare("INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'admin')")
-      .run('Test Admin', email, await hashPassword(password));
+    await db.query("INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, 'admin')", [
+      'Test Admin', email, await hashPassword(password),
+    ]);
     const res = await api('POST', '/api/auth/login', { body: { email, password } });
     if (res.status !== 200) throw new Error(`admin login failed: ${res.status} ${res.text}`);
     return { ...res.body, email, password };
@@ -118,11 +145,14 @@ async function startTestServer() {
   async function stop() {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
-    db.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    await db.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await db.pool.end();
   }
 
-  return { base, db, dbPath, api, rawGet, uniqueEmail, signupAdopter, createAdmin, stop };
+  // The first row of a query, or undefined; for checking what was saved.
+  const row = async (text, params) => (await db.query(text, params)).rows[0];
+
+  return { base, db, schema, app, row, api, rawGet, uniqueEmail, signupAdopter, createAdmin, failQueries, stop };
 }
 
 module.exports = { startTestServer };

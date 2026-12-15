@@ -1,43 +1,47 @@
 // seed.js: safe to run more than once, and fills in missing pet data.
-// Runs seed.js as its own program (like `node seed.js`) against temporary
-// databases via DB_PATH; the real cloudpaw.db is never opened.
-const { describe, test, before, after } = require('node:test');
+// Runs seed.js as its own program (like `node seed.js`), each test against its
+// own new "test_..." schema via DB_SCHEMA; real data in "public" is never
+// touched. All of them are dropped at the end.
+const { describe, test, after } = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const Database = require('better-sqlite3');
+const { Client } = require('pg');
 
 const BACKEND = path.join(__dirname, '..');
-let dir;
-before(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudpaw-seed-test-')); });
-after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
+const schemas = [];
 let counter = 0;
-const newDbPath = () => path.join(dir, `seed-${++counter}.db`);
+// A fresh schema name; seed.js creates the schema itself.
+function newSchema() {
+  const schema = `test_${process.pid}_seed_${++counter}`;
+  schemas.push(schema);
+  return schema;
+}
 
-// Runs `node seed.js` with DB_PATH set; returns what it printed.
-const runSeed = (dbPath) =>
-  execFileSync(process.execPath, ['seed.js'], { cwd: BACKEND, env: { ...process.env, DB_PATH: dbPath }, encoding: 'utf8' }).trim();
-
-// Reads all pets from a database file, closing it again.
-function readPets(dbPath) {
-  const db = new Database(dbPath, { readonly: true });
+// Runs SQL (one or more statements) in `schema` on its own connection, which
+// uses the same PG* settings as the app. Returns the last statement's rows.
+async function sql(schema, text) {
+  const client = new Client();
+  await client.connect();
   try {
-    return db.prepare('SELECT * FROM pets ORDER BY id').all();
+    const results = [].concat(await client.query(`SET search_path TO ${schema}; ${text}`));
+    return results.at(-1).rows;
   } finally {
-    db.close();
+    await client.end();
   }
 }
-function edit(dbPath, sql) {
-  const db = new Database(dbPath);
-  try {
-    db.exec(sql);
-  } finally {
-    db.close();
-  }
-}
+
+after(async () => {
+  for (const schema of schemas) await sql('public', `DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+});
+
+// Runs `node seed.js` with DB_SCHEMA set; returns what it printed.
+const runSeed = (schema) =>
+  execFileSync(process.execPath, ['seed.js'], { cwd: BACKEND, env: { ...process.env, DB_SCHEMA: schema }, encoding: 'utf8' }).trim();
+
+const readPets = (schema) => sql(schema, 'SELECT * FROM pets ORDER BY id');
+const edit = (schema, text) => sql(schema, text);
 
 const EXPECTED = {
   Luna: { age: 2, sex: 'Female', location: 'Columbus, OH' },
@@ -50,29 +54,30 @@ const EXPECTED = {
 const summary = (pets) => Object.fromEntries(pets.map((p) => [p.name, { age: p.age, sex: p.sex, location: p.location }]));
 
 describe('node seed.js', () => {
-  test('on a new database: adds the 6 pets with age, sex and location', () => {
-    const dbPath = newDbPath();
-    const out = runSeed(dbPath);
+  test('on a new database: adds the 6 pets with age, sex and location', async () => {
+    const schema = newSchema();
+    const out = runSeed(schema);
     assert.match(out, /6 added, 0 updated .*, 0 already up to date\./);
-    assert.deepEqual(summary(readPets(dbPath)), EXPECTED);
+    assert.deepEqual(summary(await readPets(schema)), EXPECTED);
   });
 
-  test('running it twice adds no duplicates and changes nothing', () => {
-    const dbPath = newDbPath();
-    runSeed(dbPath);
-    const first = readPets(dbPath);
+  test('running it twice adds no duplicates and changes nothing', async () => {
+    const schema = newSchema();
+    runSeed(schema);
+    const first = await readPets(schema);
 
-    const out = runSeed(dbPath);
+    const out = runSeed(schema);
     assert.match(out, /0 added, 0 updated .*, 6 already up to date\./);
-    assert.deepEqual(readPets(dbPath), first);
+    assert.deepEqual(await readPets(schema), first);
   });
 
-  test('on an older database (no location or sex columns): adds the columns and fills them in, keeping ages', () => {
+  test('on an older database (no location or sex columns): adds the columns and fills them in, keeping ages', async () => {
     // The pets table as it was first created, seeded before location and sex existed.
-    const dbPath = newDbPath();
-    edit(dbPath, `
+    const schema = newSchema();
+    await sql('public', `CREATE SCHEMA ${schema}`);
+    await edit(schema, `
       CREATE TABLE pets (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, species TEXT, breed TEXT,
+        id SERIAL PRIMARY KEY, name TEXT NOT NULL, species TEXT, breed TEXT,
         age INTEGER, description TEXT, photo_url TEXT, status TEXT DEFAULT 'available'
       );
       INSERT INTO pets (name, species, breed, age) VALUES
@@ -82,41 +87,41 @@ describe('node seed.js', () => {
       UPDATE pets SET status = 'adopted' WHERE name = 'Sadie';
     `);
 
-    const out = runSeed(dbPath);
+    const out = runSeed(schema);
     assert.match(out, /0 added, 6 updated/);
-    const pets = readPets(dbPath);
+    const pets = await readPets(schema);
     assert.equal(pets.length, 6, 'no duplicates');
     assert.deepEqual(summary(pets), EXPECTED);
     assert.equal(pets.find((p) => p.name === 'Sadie').status, 'adopted', 'other columns untouched');
 
-    assert.match(runSeed(dbPath), /0 added, 0 updated .*, 6 already up to date\./);
+    assert.match(runSeed(schema), /0 added, 0 updated .*, 6 already up to date\./);
   });
 
-  test('never overwrites values that are already set', () => {
-    const dbPath = newDbPath();
-    runSeed(dbPath);
-    edit(dbPath, `
+  test('never overwrites values that are already set', async () => {
+    const schema = newSchema();
+    runSeed(schema);
+    await edit(schema, `
       UPDATE pets SET age = 7, location = 'Edited City', sex = NULL WHERE name = 'Luna';
       UPDATE pets SET sex = 'Unknown', age = NULL WHERE name = 'Milo';
       UPDATE pets SET location = '' WHERE name = 'Bella';
     `);
 
-    const out = runSeed(dbPath);
+    const out = runSeed(schema);
     assert.match(out, /0 added, 3 updated .*, 3 already up to date\./);
-    const pets = summary(readPets(dbPath));
+    const pets = summary(await readPets(schema));
     assert.deepEqual(pets.Luna, { age: 7, sex: 'Female', location: 'Edited City' }, 'set values kept, empty sex filled');
     assert.deepEqual(pets.Milo, { age: 3, sex: 'Unknown', location: 'Cleveland, OH' }, '"Unknown" is a value, so it is kept');
     assert.equal(pets.Bella.location, 'Cincinnati, OH', 'an empty string counts as missing');
   });
 
-  test('leaves pets that are not in backend/data/pets.json alone', () => {
-    const dbPath = newDbPath();
-    runSeed(dbPath);
-    edit(dbPath, "INSERT INTO pets (name, species) VALUES ('Biscuit', 'Dog')");
+  test('leaves pets that are not in backend/data/pets.json alone', async () => {
+    const schema = newSchema();
+    runSeed(schema);
+    await edit(schema, "INSERT INTO pets (name, species) VALUES ('Biscuit', 'Dog')");
 
-    runSeed(dbPath);
-    const biscuit = readPets(dbPath).find((p) => p.name === 'Biscuit');
+    runSeed(schema);
+    const biscuit = (await readPets(schema)).find((p) => p.name === 'Biscuit');
     assert.deepEqual({ age: biscuit.age, sex: biscuit.sex, location: biscuit.location }, { age: null, sex: null, location: null });
-    assert.equal(readPets(dbPath).length, 7);
+    assert.equal((await readPets(schema)).length, 7);
   });
 });
