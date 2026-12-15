@@ -164,13 +164,23 @@ app.use(express.json());
 // collide with the frontend's page and asset paths.
 const api = express.Router();
 
+// Ids are SERIAL (32-bit) columns: only a positive whole number that fits can
+// be one. Returns it as a number, or null, so routes answer their usual 404
+// instead of sending Postgres a value it rejects with an error.
+const MAX_ID = 2147483647;
+function readId(raw) {
+  if (!/^[1-9]\d{0,9}$/.test(raw)) return null;
+  const id = Number(raw);
+  return id <= MAX_ID ? id : null;
+}
+
 // Deployment check: 200 {"status":"ok"} when the database answers a simple
 // query, otherwise a JSON 503 (the real error goes to the log only). Before
 // the rate limits and never cached, so monitoring can call it freely.
-api.get('/health', (req, res) => {
+api.get('/health', async (req, res) => {
   res.set('Cache-Control', 'no-store');
   try {
-    db.prepare('SELECT 1 AS ok').get();
+    await db.query('SELECT 1 AS ok');
     res.json({ status: 'ok' });
   } catch (err) {
     logError(req, 'Health check failed', err);
@@ -223,39 +233,40 @@ api.post('/messages', rateLimiter(FORM_LIMIT, `Too many messages sent. ${TRY_LAT
 
 api.use('/auth', auth.router);
 
-api.get('/pets', (req, res) => {
+api.get('/pets', async (req, res) => {
   const { species, q } = req.query;
   // Adopted pets are left out of listings and search. GET /pets/:id still
   // returns them, so old links to a pet's page keep working.
-  // (IS NOT, unlike !=, also keeps rows whose status is empty.)
-  const conditions = ["status IS NOT 'adopted'"];
+  // (IS DISTINCT FROM, unlike !=, also keeps rows whose status is empty.)
+  const conditions = ["status IS DISTINCT FROM 'adopted'"];
   const params = [];
+  // Adds a value and returns its placeholder ($1, $2, ...).
+  const param = (value) => `$${params.push(value)}`;
 
   if (species) {
-    conditions.push('species = ?');
-    params.push(species);
+    conditions.push(`species = ${param(species)}`);
   }
 
   // Free-text search: case-insensitive partial match on name, species, breed,
   // or location (city, e.g. "Columbus").
-  // % and _ are wildcards in LIKE, so escape them to search for them literally.
+  // % and _ are wildcards in ILIKE, so escape them to search for them literally.
   const term = typeof q === 'string' ? q.trim() : '';
   if (term) {
-    const pattern = `%${term.replace(/[\\%_]/g, '\\$&')}%`;
+    const pattern = param(`%${term.replace(/[\\%_]/g, '\\$&')}%`);
     const searched = ['name', 'species', 'breed', 'location'];
-    conditions.push(`(${searched.map((column) => `${column} LIKE ? ESCAPE '\\'`).join(' OR ')})`);
-    params.push(...searched.map(() => pattern));
+    conditions.push(`(${searched.map((column) => `${column} ILIKE ${pattern} ESCAPE '\\'`).join(' OR ')})`);
   }
 
   const where = conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '';
-  const rows = db.prepare(`SELECT * FROM pets${where}`).all(...params);
+  const { rows } = await db.query(`SELECT * FROM pets${where}`, params);
   res.json(rows);
 });
 
-api.get('/pets/:id', (req, res) => {
-  const pet = db.prepare('SELECT * FROM pets WHERE id = ?').get(req.params.id);
-  if (!pet) return res.status(404).json({ error: 'Pet not found' });
-  res.json(pet);
+api.get('/pets/:id', async (req, res) => {
+  const id = readId(req.params.id);
+  const { rows } = id ? await db.query('SELECT * FROM pets WHERE id = $1', [id]) : { rows: [] };
+  if (!rows[0]) return res.status(404).json({ error: 'Pet not found' });
+  res.json(rows[0]);
 });
 
 // Matches the options in admin-add.html.
@@ -358,7 +369,7 @@ function validatePet(body) {
 }
 
 // Admin only: add a pet. -> 201 with the saved pet, 400 with per-field errors.
-api.post('/pets', auth.requireAdmin, (req, res) => {
+api.post('/pets', auth.requireAdmin, async (req, res) => {
   const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
   const { values, errors } = validatePet(body);
 
@@ -367,8 +378,8 @@ api.post('/pets', auth.requireAdmin, (req, res) => {
   }
 
   try {
-    const result = db.prepare(`INSERT INTO pets (name, species, breed, age, sex, location, description, photo_url)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    const { rows } = await db.query(`INSERT INTO pets (name, species, breed, age, sex, location, description, photo_url)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`, [
       values.name,
       values.species,
       values.breed,
@@ -376,10 +387,9 @@ api.post('/pets', auth.requireAdmin, (req, res) => {
       values.sex,
       values.location,
       values.description,
-      values.photo_url
-    );
-    const pet = db.prepare('SELECT * FROM pets WHERE id = ?').get(result.lastInsertRowid);
-    res.status(201).json(pet);
+      values.photo_url,
+    ]);
+    res.status(201).json(rows[0]);
   } catch (err) {
     logError(req, 'Failed to save pet', err);
     res.status(500).json({ error: 'Could not save the pet. Please try again later.' });
@@ -390,7 +400,7 @@ api.post('/pets', auth.requireAdmin, (req, res) => {
 // Body: { photo_url }. A link sets it; "" or null removes it (the site then
 // shows its default image). Same rules as POST /pets (readPhotoUrl). Every
 // other field in the body is ignored. -> 200 with the updated pet.
-api.patch('/pets/:id', auth.requireAdmin, (req, res) => {
+api.patch('/pets/:id', auth.requireAdmin, async (req, res) => {
   const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
   // Leaving photo_url out is an error, so an empty request can't look like it worked.
   if (!Object.hasOwn(body, 'photo_url')) {
@@ -404,12 +414,13 @@ api.patch('/pets/:id', auth.requireAdmin, (req, res) => {
     return res.status(400).json({ error: 'Please fix the highlighted fields.', fields: { photo_url: photo.error } });
   }
 
-  // Only a positive whole number can be a pet's id; anything else gets the 404 below.
-  const id = /^[1-9]\d*$/.test(req.params.id) ? Number(req.params.id) : null;
+  const id = readId(req.params.id);
   try {
-    const result = id && db.prepare('UPDATE pets SET photo_url = ? WHERE id = ?').run(photo.value, id);
-    if (!result || result.changes === 0) return res.status(404).json({ error: 'Pet not found' });
-    res.json(db.prepare('SELECT * FROM pets WHERE id = ?').get(id));
+    const { rows } = id
+      ? await db.query('UPDATE pets SET photo_url = $1 WHERE id = $2 RETURNING *', [photo.value, id])
+      : { rows: [] };
+    if (!rows[0]) return res.status(404).json({ error: 'Pet not found' });
+    res.json(rows[0]);
   } catch (err) {
     logError(req, 'Failed to update pet photo', err);
     res.status(500).json({ error: 'Could not update the photo. Please try again later.' });
@@ -492,15 +503,19 @@ function validateInquiry(body) {
   return { values, errors };
 }
 
-api.post('/inquiries', (req, res) => {
+api.post('/inquiries', async (req, res) => {
   const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
   const { values, errors } = validateInquiry(body);
 
-  // better-sqlite3 enforces REFERENCES pets(id), so a missing pet would make the INSERT
+  // Postgres enforces REFERENCES pets(id), so a missing pet would make the INSERT
   // fail with a 500. Check here first so the form gets a clear 400 for petId instead.
   // Only available pets take applications (not adopted ones).
   if (!errors.petId) {
-    const pet = db.prepare('SELECT status FROM pets WHERE id = ?').get(values.petId);
+    // An id too large for the column can't be a pet (and Postgres would reject it).
+    const { rows } = values.petId <= MAX_ID
+      ? await db.query('SELECT status FROM pets WHERE id = $1', [values.petId])
+      : { rows: [] };
+    const pet = rows[0];
     if (!pet) {
       errors.petId = 'That pet could not be found.';
     } else if ((pet.status ?? 'available') !== 'available') {
@@ -513,9 +528,9 @@ api.post('/inquiries', (req, res) => {
   }
 
   try {
-    const result = db.prepare(`INSERT INTO inquiries
+    const { rows } = await db.query(`INSERT INTO inquiries
       (pet_id, name, email, phone, city, housing, yard, other_pets, reason)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`, [
       values.petId,
       values.name,
       values.email,
@@ -524,9 +539,9 @@ api.post('/inquiries', (req, res) => {
       values.housing,
       values.yard,
       values.otherPets,
-      values.reason
-    );
-    res.status(201).json({ id: Number(result.lastInsertRowid), message: 'Application received!' });
+      values.reason,
+    ]);
+    res.status(201).json({ id: rows[0].id, message: 'Application received!' });
   } catch (err) {
     logError(req, 'Failed to save inquiry', err);
     res.status(500).json({ error: 'Could not save your application. Please try again later.' });
@@ -544,11 +559,11 @@ const INQUIRY_SELECT = `
   LEFT JOIN pets p ON p.id = i.pet_id`;
 
 // Admin only: every saved application, newest first, with the pet's name.
-api.get('/inquiries', auth.requireAdmin, (req, res) => {
+api.get('/inquiries', auth.requireAdmin, async (req, res) => {
   // Contains applicants' personal details, so never let a browser or proxy cache it.
   res.set('Cache-Control', 'no-store');
   try {
-    const rows = db.prepare(`${INQUIRY_SELECT} ORDER BY i.created_at DESC, i.id DESC`).all();
+    const { rows } = await db.query(`${INQUIRY_SELECT} ORDER BY i.created_at DESC, i.id DESC`);
     res.json(rows);
   } catch (err) {
     logError(req, 'Failed to load inquiries', err);
@@ -566,7 +581,7 @@ api.get('/inquiries', auth.requireAdmin, (req, res) => {
 // -> 200 { application, autoDenied: [ids of applications denied automatically] }
 const DECISIONS = ['approved', 'denied'];
 
-api.patch('/inquiries/:id', auth.requireAdmin, (req, res) => {
+api.patch('/inquiries/:id', auth.requireAdmin, async (req, res) => {
   res.set('Cache-Control', 'no-store');
   const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
   if (!DECISIONS.includes(body.status)) {
@@ -576,13 +591,17 @@ api.patch('/inquiries/:id', auth.requireAdmin, (req, res) => {
     });
   }
 
-  // Only a positive whole number can be an application's id; anything else gets the 404 below.
-  const id = /^[1-9]\d*$/.test(req.params.id) ? Number(req.params.id) : null;
+  const id = readId(req.params.id);
+  if (!id) return res.status(404).json({ error: 'Application not found' });
 
-  // All checks and updates run in one transaction, so two decisions made at
-  // the same moment can't both succeed. Returns { status, body } to send.
-  const decide = db.transaction(() => {
-    const inquiry = id && db.prepare('SELECT id, pet_id, status FROM inquiries WHERE id = ?').get(id);
+  // All checks and updates run in one transaction. FOR UPDATE locks the
+  // application and its pet until it ends, so a second decision made at the
+  // same moment waits, then sees the first one's result (409) instead of
+  // overwriting it. Returns { status, body } to send.
+  async function decide(client) {
+    const one = async (text, params) => (await client.query(text, params)).rows[0];
+
+    const inquiry = await one('SELECT id, pet_id, status FROM inquiries WHERE id = $1 FOR UPDATE', [id]);
     if (!inquiry) return { status: 404, body: { error: 'Application not found' } };
 
     if (inquiry.status !== 'pending') {
@@ -591,26 +610,26 @@ api.patch('/inquiries/:id', auth.requireAdmin, (req, res) => {
 
     let autoDenied = [];
     if (body.status === 'approved') {
-      const pet = db.prepare('SELECT status FROM pets WHERE id = ?').get(inquiry.pet_id);
+      const pet = await one('SELECT status FROM pets WHERE id = $1 FOR UPDATE', [inquiry.pet_id]);
       if (pet && pet.status === 'adopted') {
         return { status: 409, body: { error: 'This pet has already been adopted.' } };
       }
-      db.prepare("UPDATE pets SET status = 'adopted' WHERE id = ?").run(inquiry.pet_id);
-      autoDenied = db.prepare(
-        "SELECT id FROM inquiries WHERE pet_id = ? AND id != ? AND status = 'pending' ORDER BY id"
-      ).all(inquiry.pet_id, inquiry.id).map((row) => row.id);
-      db.prepare(
-        "UPDATE inquiries SET status = 'denied' WHERE pet_id = ? AND id != ? AND status = 'pending'"
-      ).run(inquiry.pet_id, inquiry.id);
+      await client.query("UPDATE pets SET status = 'adopted' WHERE id = $1", [inquiry.pet_id]);
+      const denied = await client.query(
+        `UPDATE inquiries SET status = 'denied'
+         WHERE pet_id = $1 AND id != $2 AND status = 'pending' RETURNING id`,
+        [inquiry.pet_id, inquiry.id]
+      );
+      autoDenied = denied.rows.map((row) => row.id).sort((a, b) => a - b);
     }
 
-    db.prepare('UPDATE inquiries SET status = ? WHERE id = ?').run(body.status, inquiry.id);
-    const application = db.prepare(`${INQUIRY_SELECT} WHERE i.id = ?`).get(inquiry.id);
+    await client.query('UPDATE inquiries SET status = $1 WHERE id = $2', [body.status, inquiry.id]);
+    const application = await one(`${INQUIRY_SELECT} WHERE i.id = $1`, [inquiry.id]);
     return { status: 200, body: { application, autoDenied } };
-  });
+  }
 
   try {
-    const result = decide();
+    const result = await db.transaction(decide);
     res.status(result.status).json(result.body);
   } catch (err) {
     logError(req, 'Failed to update inquiry', err);
@@ -659,7 +678,7 @@ function validateMessage(body) {
 }
 
 // Public: anyone can send a message from the About page.
-api.post('/messages', (req, res) => {
+api.post('/messages', async (req, res) => {
   const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
   const { values, errors } = validateMessage(body);
 
@@ -668,9 +687,11 @@ api.post('/messages', (req, res) => {
   }
 
   try {
-    const result = db.prepare('INSERT INTO messages (name, email, message) VALUES (?, ?, ?)')
-      .run(values.name, values.email, values.message);
-    res.status(201).json({ id: Number(result.lastInsertRowid), message: 'Message sent!' });
+    const { rows } = await db.query(
+      'INSERT INTO messages (name, email, message) VALUES ($1, $2, $3) RETURNING id',
+      [values.name, values.email, values.message]
+    );
+    res.status(201).json({ id: rows[0].id, message: 'Message sent!' });
   } catch (err) {
     logError(req, 'Failed to save message', err);
     res.status(500).json({ error: 'Could not send your message. Please try again later.' });
