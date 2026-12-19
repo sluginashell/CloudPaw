@@ -3,6 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const { rateLimit } = require('express-rate-limit');
+const { BedrockRuntimeClient, ConverseCommand } = require('@aws-sdk/client-bedrock-runtime');
 const db = require('./db');
 const auth = require('./auth');
 
@@ -88,6 +89,12 @@ const config = {
   nodeEnv: process.env.NODE_ENV || 'development',
   allowedOrigins: readOrigins(process.env.ALLOWED_ORIGIN),
   trustProxy: readTrustProxy(process.env.TRUST_PROXY),
+  // BEDROCK_MODEL_ID: the Amazon Bedrock model (or inference profile) that
+  // answers POST /api/chat. Unset: chat answers 503 and the site falls back to
+  // its built-in replies. AWS_REGION: the region to call Bedrock in. AWS
+  // credentials come from the SDK's usual places (the EC2 instance role on AWS).
+  bedrockModelId: process.env.BEDROCK_MODEL_ID?.trim() || undefined,
+  awsRegion: process.env.AWS_REGION?.trim() || undefined,
 };
 
 /* ---------- Logging ---------- */
@@ -249,6 +256,9 @@ api.post('/auth/login', rateLimiter(LOGIN_LIMIT, `Too many sign-in attempts. ${T
 api.post('/auth/signup', rateLimiter(SIGNUP_LIMIT, `Too many sign-up attempts. ${TRY_LATER}`));
 api.post('/inquiries', rateLimiter(FORM_LIMIT, `Too many applications sent. ${TRY_LATER}`));
 api.post('/messages', rateLimiter(FORM_LIMIT, `Too many messages sent. ${TRY_LATER}`));
+// Same limit as the forms, with its own counter. Each chat message is a paid
+// Bedrock call, so this also caps what one visitor can cost.
+api.post('/chat', rateLimiter(FORM_LIMIT, `Too many chat messages sent. ${TRY_LATER}`));
 
 api.use('/auth', auth.router);
 
@@ -714,6 +724,84 @@ api.post('/messages', async (req, res) => {
   } catch (err) {
     logError(req, 'Failed to save message', err);
     res.status(500).json({ error: 'Could not send your message. Please try again later.' });
+  }
+});
+
+/* ---------- Chat (Amazon Bedrock) ---------- */
+// POST /chat { message } -> 200 { reply }. One question per request, no
+// history. The model is given only the available pets and the adoption steps,
+// and told to stay on topic. Any problem (chat not set up, Bedrock failing or
+// too slow) is a 503 with one generic message; the site then uses its built-in
+// replies. Messages are never stored or logged.
+const CHAT_MAX = 500;
+const CHAT_TIMEOUT_MS = 10_000;
+const CHAT_UNAVAILABLE = { error: 'Chat is not available right now.' };
+
+// Created on first use, so the app starts without AWS settings.
+let bedrock;
+const bedrockClient = () => (bedrock ??= new BedrockRuntimeClient(config.awsRegion ? { region: config.awsRegion } : {}));
+
+// One line per pet; missing values are written as "unknown".
+function petLine(pet) {
+  const value = (v) => (v === null || v === undefined || v === '' ? 'unknown' : v);
+  const age = typeof pet.age === 'number' ? `${pet.age} ${pet.age === 1 ? 'year' : 'years'} old` : 'age unknown';
+  return `- id ${pet.id}: ${pet.name}; species: ${value(pet.species)}; breed: ${value(pet.breed)}; ` +
+    `age: ${age}; sex: ${value(pet.sex)}; location: ${value(pet.location)}`;
+}
+
+function chatSystemPrompt(pets) {
+  return [
+    'You are the CloudPaw adoption assistant on the CloudPaw pet adoption website.',
+    'Rules:',
+    '- Answer only questions about CloudPaw, its available pets and how to adopt.',
+    '- Recommend only pets from the list below. Never invent pets or details that are not in the list. If no pet fits, say so.',
+    '- Keep answers to 2-4 short sentences.',
+    '- Plain text only: no markdown, no lists, no links, no formatting.',
+    '- If asked about anything else, politely steer the conversation back to adopting a pet.',
+    '',
+    'How to adopt: browse the Find a Pet page, open a pet\'s page and choose Apply to Adopt, then fill in the short form (no account needed). The shelter contacts applicants within 2-3 business days. Questions can be sent from the About page.',
+    '',
+    pets.length ? 'Pets available for adoption right now:' : 'No pets are available for adoption right now.',
+    ...pets.map(petLine),
+  ].join('\n');
+}
+
+api.post('/chat', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!config.bedrockModelId) return res.status(503).json(CHAT_UNAVAILABLE);
+
+  const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+  const raw = body.message;
+  let error = null;
+  if (raw === undefined || raw === null || raw === '') error = 'This field is required.';
+  else if (typeof raw !== 'string') error = 'Must be text.';
+  else if (!raw.trim()) error = 'This field is required.';
+  else if (raw.trim().length > CHAT_MAX) error = `Must be ${CHAT_MAX} characters or fewer.`;
+  if (error) return res.status(400).json({ error: 'Please fix the highlighted fields.', fields: { message: error } });
+
+  try {
+    const { rows: pets } = await db.query(
+      `SELECT id, name, species, breed, age, sex, location FROM pets
+       WHERE status IS DISTINCT FROM 'adopted' ORDER BY id`
+    );
+    const result = await bedrockClient().send(
+      new ConverseCommand({
+        modelId: config.bedrockModelId,
+        system: [{ text: chatSystemPrompt(pets) }],
+        messages: [{ role: 'user', content: [{ text: raw.trim() }] }],
+        inferenceConfig: { maxTokens: 300, temperature: 0.3 },
+      }),
+      { abortSignal: AbortSignal.timeout(CHAT_TIMEOUT_MS) }
+    );
+    const reply = (result?.output?.message?.content || [])
+      .map((block) => (typeof block.text === 'string' ? block.text : ''))
+      .join('')
+      .trim();
+    if (!reply) throw new Error(`Bedrock returned no text (stopReason: ${result?.stopReason})`);
+    res.json({ reply });
+  } catch (err) {
+    logError(req, 'Chat failed', err);
+    res.status(503).json(CHAT_UNAVAILABLE);
   }
 });
 
