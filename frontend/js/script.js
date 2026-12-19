@@ -864,14 +864,18 @@ const pages = {
 
 /* ---------- Chat widget ("Ask AI", every page) ---------- */
 // A floating "Ask AI" button in the bottom-right corner opens a small chat box
-// above it. No AI service is connected: replies are built here from the
-// available pets (GET /api/pets, loaded on the first message and reused).
-// The conversation and whether the box is open are kept in sessionStorage, so
-// they carry over between pages in the same tab and are cleared when the tab
-// closes. Messages typed into the chat are never sent to the server.
+// above it. Each message is sent to POST /api/chat, where Amazon Bedrock
+// answers using the available pets; the reply is shown as plain text. If that
+// fails (chat not set up, Bedrock down, offline, rate limited), the reply is
+// built here instead by chatReply() from the available pets (GET /api/pets,
+// loaded when first needed and reused). The server doesn't store or log chat
+// messages. The conversation and whether the box is open are kept in
+// sessionStorage, so they carry over between pages in the same tab and are
+// cleared when the tab closes.
 const CHAT_STORAGE_KEY = "cloudpaw.chat";
 const CHAT_GREETING = "Hi! Ask me about adopting a pet.";
 const CHAT_MAX_SAVED = 50; // messages kept between pages
+const CHAT_TIMEOUT_MS = 15000; // the server gives Bedrock 10 s; then fall back
 const CHAT_FALLBACK = [
   { text: "Ask me about any of our pets by name, or ask about our dogs or cats. To browse everything, try " },
   { text: "Find a Pet", href: "pets.html" },
@@ -963,6 +967,22 @@ function chatReply(text, pets) {
   }
 
   return fallback;
+}
+
+// Asks the AI assistant (POST /api/chat). Resolves to the reply text, or
+// rejects on any failure so the caller can fall back to chatReply().
+async function askAssistant(text) {
+  const res = await fetch(`${CONFIG.API_BASE}/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message: text }),
+    signal: AbortSignal.timeout(CHAT_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`Chat request failed (${res.status})`);
+  const data = await res.json();
+  const reply = typeof data?.reply === "string" ? data.reply.trim() : "";
+  if (!reply) throw new Error("Chat reply was empty");
+  return reply;
 }
 
 function loadChat() {
@@ -1082,12 +1102,16 @@ function initChatWidget() {
     if (!text) return;
     input.value = "";
     addMessage({ from: "user", text });
-    // Answer after the pets have loaded and a short pause, so the reply
-    // doesn't appear instantly.
+    // The assistant's reply, or the built-in replies if it can't answer. A
+    // short pause either way, so a reply doesn't appear instantly. The
+    // assistant's reply is a plain { text } message, so addBubble shows it
+    // with textContent: never as HTML or links.
     const pause = new Promise((resolve) => setTimeout(resolve, 600));
-    Promise.all([loadChatPets(), pause]).then(([pets]) => {
-      for (const parts of chatReply(text, pets)) addMessage({ from: "bot", parts });
-    });
+    const answer = askAssistant(text).then(
+      (reply) => [{ from: "bot", text: reply }],
+      () => loadChatPets().then((pets) => chatReply(text, pets).map((parts) => ({ from: "bot", parts }))),
+    );
+    Promise.all([answer, pause]).then(([messages]) => messages.forEach(addMessage));
   });
 }
 

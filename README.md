@@ -112,7 +112,7 @@ $env:NODE_ENV="production"; npm start    # Windows PowerShell
 ```
 
 ### Rate limits
-Each IP address can make, per 15 minutes: 10 failed sign-ins, 5 sign-ups, 20 adoption applications and 20 contact messages. After that, the API answers `429 Too Many Requests` until the 15 minutes are up. Change the limits with `RATE_LIMIT_LOGIN`, `RATE_LIMIT_SIGNUP` and `RATE_LIMIT_FORMS` (for example `RATE_LIMIT_LOGIN=50 npm start`). The counts are kept in the server's memory and reset when it restarts. Behind a load balancer, set `TRUST_PROXY` (see [Backend settings](#backend-settings-environment-variables)) so each visitor is counted separately. On AWS each instance keeps its own counts, so with two instances running, a visitor can get up to double the limit. That's acceptable for the demo.
+Each IP address can make, per 15 minutes: 10 failed sign-ins, 5 sign-ups, 20 adoption applications, 20 contact messages and 20 chat messages. After that, the API answers `429 Too Many Requests` until the 15 minutes are up. Change the limits with `RATE_LIMIT_LOGIN`, `RATE_LIMIT_SIGNUP` and `RATE_LIMIT_FORMS` (for example `RATE_LIMIT_LOGIN=50 npm start`). The counts are kept in the server's memory and reset when it restarts. Behind a load balancer, set `TRUST_PROXY` (see [Backend settings](#backend-settings-environment-variables)) so each visitor is counted separately. On AWS each instance keeps its own counts, so with two instances running, a visitor can get up to double the limit. That's acceptable for the demo.
 
 ### Troubleshooting
 - **`ECONNREFUSED` or `connect ... 5432`:** Postgres isn't running. Start it with `docker start cloudpaw-db` (Docker) or `brew services start postgresql@16` (Homebrew).
@@ -140,7 +140,9 @@ Set them in `backend/.env` (which `npm start` loads), or when starting the serve
 | `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` | Set in `backend/.env` (see [Set up `.env`](#set-up-env)) | The Postgres connection, using Postgres's standard variable names. |
 | `PGSSLROOTCERT` | Not set: no SSL | Path to a certificate bundle. When set, the connection uses SSL and checks the database server's certificate against it. On AWS, the RDS certificate bundle. |
 | `DB_SCHEMA` | Not set: the `public` schema | Use a different schema in the same database. The tests set their own; you normally leave it unset. |
-| `RATE_LIMIT_LOGIN`, `RATE_LIMIT_SIGNUP`, `RATE_LIMIT_FORMS` | `10`, `5`, `20` per 15 minutes | See [Rate limits](#rate-limits). |
+| `BEDROCK_MODEL_ID` | Not set: chat is off | The Amazon Bedrock model ID or inference profile ID that answers the chat widget (`POST /api/chat`). While it's unset, or whenever Bedrock fails, the API answers `503` and the widget uses its built-in replies instead. |
+| `AWS_REGION` | Not set | The AWS region to call Bedrock in, e.g. `us-east-1`. Needed when `BEDROCK_MODEL_ID` is set. AWS credentials come from the usual places (on EC2, the instance's IAM role). |
+| `RATE_LIMIT_LOGIN`, `RATE_LIMIT_SIGNUP`, `RATE_LIMIT_FORMS` | `10`, `5`, `20` per 15 minutes | See [Rate limits](#rate-limits). `RATE_LIMIT_FORMS` also limits chat messages, with a separate count. |
 
 ### Frontend setting (`frontend/js/config.js`)
 | Setting | Default | What it does |
@@ -190,7 +192,9 @@ RDS is not publicly accessible. To run the seed or create-admin scripts, connect
   - `ALLOWED_ORIGIN` is the frontend's address: the S3 website address, or the CloudFront address if you use CloudFront. List both, separated by a comma, if people use both. Browsers then let only those sites call the API; unset, any website could.
   - `TRUST_PROXY=1` because the load balancer is the one proxy in front of the server. If CloudFront ever forwards API requests to the load balancer, use `2`.
   - `PG*` point at the RDS endpoint, and `PGSSLROOTCERT` makes the connection use SSL and check that it really is your RDS database.
+  - To turn on the AI chat, add `BEDROCK_MODEL_ID=<model or inference profile ID>` and `AWS_REGION=<region>` (see the IAM role below). Without them the chat widget still works, with its built-in replies.
   - Leave `PORT` (3000) and `HOST` unset. Leave `LOG_REQUESTS` on; with systemd the log lines go to the journal (`journalctl`), and the CloudWatch agent can send them on to CloudWatch.
+- **IAM role for the chat:** the instances' IAM role (in the launch template) needs `bedrock:InvokeModel` on the model in `BEDROCK_MODEL_ID`. The chat uses Bedrock's Converse API, which is covered by that permission. For a foundation model, allow its ARN, `arn:aws:bedrock:<region>::foundation-model/<model-id>`. For a cross-region inference profile (IDs starting with `us.`, `eu.` and so on), allow the inference profile's ARN and the foundation model's ARN in each region the profile can route to. The model must also be enabled for your account under Model access in the Bedrock console. No access keys go on the instance: the SDK picks up the role automatically.
 - The tables are created automatically when the first instance starts. Seed the database and create the admin account once, from any instance, as locally: `node --env-file=.env seed.js` and `node --env-file=.env create-admin.js you@example.com "Your Name"`.
 
 **Load balancer (Safia):**

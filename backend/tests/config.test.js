@@ -14,7 +14,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const { startTestServer } = require('./helpers');
 
 const BACKEND = path.join(__dirname, '..');
-const SETTINGS = ['PORT', 'HOST', 'NODE_ENV', 'ALLOWED_ORIGIN', 'LOG_REQUESTS', 'TRUST_PROXY'];
+const SETTINGS = ['PORT', 'HOST', 'NODE_ENV', 'ALLOWED_ORIGIN', 'LOG_REQUESTS', 'TRUST_PROXY', 'BEDROCK_MODEL_ID', 'AWS_REGION'];
 
 let t;
 before(async () => { t = await startTestServer(); });
@@ -70,6 +70,7 @@ describe('settings', () => {
     const { status, config } = readConfig({
       PORT: '8080', HOST: '127.0.0.1', NODE_ENV: 'production', LOG_REQUESTS: 'off',
       ALLOWED_ORIGIN: ' http://localhost:3000 ,https://D1234.CloudFront.net/ ', TRUST_PROXY: '2',
+      BEDROCK_MODEL_ID: ' us.example.model-v1:0 ', AWS_REGION: 'us-east-2',
     });
     assert.equal(status, 0);
     assert.deepEqual(config, {
@@ -79,6 +80,8 @@ describe('settings', () => {
       nodeEnv: 'production',
       allowedOrigins: ['http://localhost:3000', 'https://d1234.cloudfront.net'],
       trustProxy: 2,
+      bedrockModelId: 'us.example.model-v1:0',
+      awsRegion: 'us-east-2',
     });
   });
 
